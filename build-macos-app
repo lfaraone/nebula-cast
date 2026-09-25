@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+app="$root/build/Nebula Focus.app"
+mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/Resources"
+mkdir -p "$root/build/module-cache"
+cp "$root/macos/Info.plist" "$app/Contents/Info.plist"
+cp "$root/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+CLANG_MODULE_CACHE_PATH="$root/build/module-cache" \
+SWIFT_MODULE_CACHE_PATH="$root/build/module-cache" \
+xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
+    -O -framework AppKit -framework Carbon \
+    "$root/macos/NebulaFocus.swift" -o "$app/Contents/MacOS/NebulaFocus"
+codesign --force --sign - "$app"
+printf 'Built %s\n' "$app"

@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Open Nebula manual focus and forward terminal arrow keys over ADB."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+import select
+import subprocess
+import sys
+import termios
+import time
+import tty
+import xml.etree.ElementTree as ET
+
+
+FOCUS_KEYCODE = "194"  # Vendor remote Focus button (KEYCODE_BUTTON_7).
+MANUAL_FOCUS_ID = "com.zhixin.nebulasmart:id/iv_manual_focus"
+SHORTCUT_CENTER_ID = "com.zhixin.projector.settings:id/global_menu_button_center"
+SHORTCUT_TITLE_ID = "com.zhixin.projector.settings:id/tv_title"
+UI_DUMP_PATH = "/sdcard/nebula-focus-cli.xml"
+IDLE_SECONDS = 5.0
+
+
+class FocusError(Exception):
+    pass
+
+
+class Adb:
+    def __init__(self, executable: str, serial: str | None):
+        self.prefix = [executable]
+        if serial:
+            self.prefix += ["-s", serial]
+
+    def run(self, *args: str, timeout: float = 15) -> str:
+        command = [*self.prefix, *args]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=timeout, check=False
+            )
+        except FileNotFoundError as exc:
+            raise FocusError(f"ADB executable not found: {self.prefix[0]}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise FocusError(f"ADB timed out while running: {' '.join(args)}") from exc
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise FocusError(f"ADB failed ({' '.join(args)}): {detail}")
+        return result.stdout
+
+    def key(self, name: str) -> None:
+        self.run("shell", "input", "keyevent", name)
+
+
+def check_device(adb: Adb, serial: str | None) -> None:
+    if serial:
+        state = adb.run("get-state").strip()
+        if state != "device":
+            raise FocusError(f"ADB device {serial} is {state or 'unavailable'}")
+        return
+    lines = adb.run("devices").splitlines()[1:]
+    devices = [line.split()[0] for line in lines if line.split()[1:] == ["device"]]
+    if not devices:
+        raise FocusError("No connected, authorized ADB device found")
+    if len(devices) > 1:
+        raise FocusError("Multiple ADB devices found; choose the projector with --serial")
+
+
+def dump_ui(adb: Adb) -> ET.Element:
+    adb.run("shell", "uiautomator", "dump", UI_DUMP_PATH, timeout=20)
+    xml = adb.run("exec-out", "cat", UI_DUMP_PATH)
+    try:
+        return ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise FocusError("Could not read the projector UI hierarchy") from exc
+
+
+def manual_focus_visible(root: ET.Element) -> bool:
+    return any(node.get("resource-id") == MANUAL_FOCUS_ID for node in root.iter("node"))
+
+
+def focus_overlay_visible(root: ET.Element) -> bool:
+    return manual_focus_visible(root) or any(
+        node.get("resource-id") == SHORTCUT_CENTER_ID for node in root.iter("node")
+    )
+
+
+def close_focus_overlay(adb: Adb) -> None:
+    if focus_overlay_visible(dump_ui(adb)):
+        adb.key("KEYCODE_BACK")
+
+
+def open_manual_focus(adb: Adb) -> None:
+    adb.run("shell", "input", "keyevent", "--longpress", FOCUS_KEYCODE)
+    root = dump_ui(adb)
+    center_focused = any(
+        node.get("resource-id") == SHORTCUT_CENTER_ID and node.get("focused") == "true"
+        for node in root.iter("node")
+    )
+    title = next(
+        (node.get("text") for node in root.iter("node") if node.get("resource-id") == SHORTCUT_TITLE_ID),
+        None,
+    )
+    if not center_focused or title != "Manual Focus":
+        if focus_overlay_visible(root):
+            adb.key("KEYCODE_BACK")
+        raise FocusError(
+            "The shortcut panel does not have Manual Focus selected at its center; "
+            "check the projector's shortcut customization"
+        )
+    adb.key("KEYCODE_DPAD_CENTER")
+
+
+def read_escape(fd: int) -> bytes:
+    sequence = bytearray(b"\x1b")
+    while len(sequence) < 12:
+        ready, _, _ = select.select([fd], [], [], 0.08)
+        if not ready:
+            break
+        character = os.read(fd, 1)
+        if not character:
+            break
+        sequence.extend(character)
+        if character in (b"C", b"D") or character.isalpha():
+            break
+    return bytes(sequence)
+
+
+def interactive_focus(adb: Adb) -> None:
+    if not sys.stdin.isatty():
+        raise FocusError("Interactive focus needs a terminal for left/right arrow keys")
+
+    print("Manual focus ready. Press ← / → to adjust, q to quit.")
+    print("Exits after 5 seconds without a keypress.", flush=True)
+    fd = sys.stdin.fileno()
+    previous = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        deadline = time.monotonic() + IDLE_SECONDS
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            in_flight = None
+            while True:
+                if in_flight is not None and in_flight.done():
+                    in_flight.result()
+                    in_flight = None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Keep reading the terminal while ADB is busy, so repeats cannot pile up.
+                wait = min(remaining, 0.05) if in_flight is not None else remaining
+                ready, _, _ = select.select([fd], [], [], wait)
+                if not ready:
+                    continue
+                character = os.read(fd, 1)
+                if not character or character == b"q":
+                    break
+                if character == b"\x1b":
+                    character = read_escape(fd)
+                if in_flight is None:
+                    if character in (b"\x1b[D", b"\x1bOD"):
+                        in_flight = executor.submit(adb.key, "KEYCODE_DPAD_LEFT")
+                        print("←", flush=True)
+                    elif character in (b"\x1b[C", b"\x1bOC"):
+                        in_flight = executor.submit(adb.key, "KEYCODE_DPAD_RIGHT")
+                        print("→", flush=True)
+                deadline = time.monotonic() + IDLE_SECONDS
+            if in_flight is not None:
+                in_flight.result()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Adjust Nebula Cosmos 4K SE manual focus over ADB")
+    parser.add_argument("--serial", help="ADB serial when more than one device is connected")
+    parser.add_argument("--adb", default="adb", help="ADB executable (default: adb)")
+    args = parser.parse_args()
+    try:
+        if not sys.stdin.isatty():
+            raise FocusError("Interactive focus needs a terminal for left/right arrow keys")
+        adb = Adb(args.adb, args.serial)
+        check_device(adb, args.serial)
+        open_manual_focus(adb)
+        try:
+            interactive_focus(adb)
+        finally:
+            close_focus_overlay(adb)
+    except FocusError as exc:
+        print(f"nebula-focus: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
