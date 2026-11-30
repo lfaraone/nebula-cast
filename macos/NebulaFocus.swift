@@ -37,11 +37,10 @@ private final class HierarchyReader: NSObject, XMLParserDelegate {
 
 private final class Adb {
     private let executable: URL
-    private let serial: String?
+    private let serial: String
 
     init() throws {
         let environment = ProcessInfo.processInfo.environment
-        serial = environment["NEBULA_FOCUS_SERIAL"].flatMap { $0.isEmpty ? nil : $0 }
         let name = environment["NEBULA_FOCUS_ADB"] ?? "adb"
         let candidates: [String]
         if name.contains("/") {
@@ -53,11 +52,41 @@ private final class Adb {
         guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw FocusError(message: "ADB executable not found. Install adb or set NEBULA_FOCUS_ADB.")
         }
-        executable = URL(fileURLWithPath: path)
+        let executable = URL(fileURLWithPath: path)
+        self.executable = executable
+
+        let configuredSerial = [environment["NEBULA_FOCUS_SERIAL"], environment["ANDROID_SERIAL"]]
+            .compactMap { $0 }.first(where: { !$0.isEmpty })
+        if let configuredSerial {
+            let state = try Self.run(executable, ["-s", configuredSerial, "get-state"], timeout: 15)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard state == "device" else {
+                throw FocusError(message: "ADB device \(configuredSerial) is \(state.isEmpty ? "unavailable" : state)")
+            }
+            serial = configuredSerial
+        } else {
+            let listing = try Self.run(executable, ["devices"], timeout: 15)
+            let devices = listing.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+                let fields = line.split(whereSeparator: \.isWhitespace)
+                guard fields.count >= 2, fields[1] == "device" else { return nil }
+                return String(fields[0])
+            }
+            guard let device = devices.first else {
+                throw FocusError(message: "No connected, authorised ADB device found")
+            }
+            guard devices.count == 1 else {
+                throw FocusError(message: "Multiple authorised ADB devices found: \(devices.joined(separator: ", ")). Set NEBULA_FOCUS_SERIAL to the projector’s serial and relaunch Nebula Focus.")
+            }
+            serial = device
+        }
     }
 
     @discardableResult
     func run(_ arguments: [String], timeout: TimeInterval = 15) throws -> String {
+        try Self.run(executable, ["-s", serial] + arguments, timeout: timeout)
+    }
+
+    private static func run(_ executable: URL, _ arguments: [String], timeout: TimeInterval) throws -> String {
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let errorURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         FileManager.default.createFile(atPath: outputURL.path, contents: nil)
@@ -73,7 +102,7 @@ private final class Adb {
 
         let process = Process()
         process.executableURL = executable
-        process.arguments = (serial.map { ["-s", $0] } ?? []) + arguments
+        process.arguments = arguments
         process.standardOutput = output
         process.standardError = errors
         let finished = DispatchSemaphore(value: 0)
@@ -98,22 +127,6 @@ private final class Adb {
 
     func key(_ name: String) throws {
         try run(["shell", "input", "keyevent", name])
-    }
-
-    func checkDevice() throws {
-        if let serial {
-            let state = try run(["get-state"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard state == "device" else {
-                throw FocusError(message: "ADB device \(serial) is \(state.isEmpty ? "unavailable" : state)")
-            }
-            return
-        }
-        let lines = try run(["devices"]).split(separator: "\n").dropFirst()
-        let devices = lines.filter { $0.split(whereSeparator: \.isWhitespace).dropFirst().first == "device" }
-        if devices.isEmpty { throw FocusError(message: "No connected, authorized ADB device found") }
-        if devices.count > 1 {
-            throw FocusError(message: "Multiple ADB devices found; set NEBULA_FOCUS_SERIAL")
-        }
     }
 
     private func dumpUI() throws -> HierarchyReader {
@@ -161,43 +174,9 @@ private final class FocusWindow: NSWindow {
     }
 }
 
-private func makeMenuBarIcon() -> NSImage {
-    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-        NSColor.black.setStroke()
-        NSColor.black.setFill()
-
-        let handle = NSBezierPath()
-        handle.lineWidth = 1.5
-        handle.lineCapStyle = .round
-        handle.move(to: NSPoint(x: 5.6, y: 13.7))
-        handle.line(to: NSPoint(x: 5.6, y: 15.0))
-        handle.curve(to: NSPoint(x: 7.0, y: 16.4),
-                     controlPoint1: NSPoint(x: 5.6, y: 15.8),
-                     controlPoint2: NSPoint(x: 6.2, y: 16.4))
-        handle.line(to: NSPoint(x: 11.0, y: 16.4))
-        handle.curve(to: NSPoint(x: 12.4, y: 15.0),
-                     controlPoint1: NSPoint(x: 11.8, y: 16.4),
-                     controlPoint2: NSPoint(x: 12.4, y: 15.8))
-        handle.line(to: NSPoint(x: 12.4, y: 13.7))
-        handle.stroke()
-
-        let body = NSBezierPath(roundedRect: NSRect(x: 2.8, y: 1.8, width: 12.4, height: 12.2),
-                                xRadius: 2.3, yRadius: 2.3)
-        body.lineWidth = 1.5
-        body.stroke()
-
-        let lens = NSBezierPath(ovalIn: NSRect(x: 6.5, y: 6.7, width: 5.0, height: 5.0))
-        lens.lineWidth = 1.5
-        lens.stroke()
-        NSBezierPath(ovalIn: NSRect(x: 8.35, y: 8.55, width: 1.3, height: 1.3)).fill()
-        return true
-    }
-    image.isTemplate = true
-    return image
-}
-
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private var statusItem: NSStatusItem!
+    private var actionsWindow: NSWindow?
+    private var powerStatusLabel: NSTextField?
     private var window: FocusWindow?
     private var titleLabel: NSTextField?
     private var detailLabel: NSTextField?
@@ -210,19 +189,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var focusHotKey: EventHotKeyRef?
     private var macHotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
+    private var finishedLaunching = false
+    private var requestedFocus = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = makeMenuBarIcon()
-        statusItem.button?.imagePosition = .imageOnly
-        statusItem.button?.toolTip = "Nebula Focus"
-        let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Open Focus  ⌘⌥F", action: #selector(openFocus), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Switch to Mac  ⌘⌥H", action: #selector(switchToMac), keyEquivalent: ""))
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Nebula Focus", action: #selector(quit), keyEquivalent: "q"))
-        statusItem.menu = menu
+        NotificationCenter.default.addObserver(self, selector: #selector(showActions),
+                                               name: .showNebulaActions, object: nil)
         let eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let userData = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
@@ -252,6 +225,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             showWindow()
             showError("Could not register \(shortcuts) (another app may use it)")
         }
+        finishedLaunching = true
+        if requestedFocus || ProcessInfo.processInfo.arguments.contains("--open-focus") {
+            chooseFocus()
+        } else {
+            showActions()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Closing the chooser leaves this accessory app running. Finder and
+        // Launch Services send a reopen event on subsequent launches.
+        showActions()
+        return false
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard urls.contains(where: {
+            $0.scheme == "nebula-focus" && $0.host == "focus"
+                && ($0.path.isEmpty || $0.path == "/")
+        }) else { return }
+        // AppKit can deliver the launch URL before startup finishes.
+        requestedFocus = true
+        if finishedLaunching { chooseFocus() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -261,10 +257,96 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     @objc private func quit() {
+        actionsWindow?.close()
         window?.close()
         keyQueue.async {
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
+    }
+
+    @objc private func showActions() {
+        if let actionsWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            actionsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let frame = NSRect(x: 0, y: 0, width: 290, height: 222)
+        let chooser = NSWindow(contentRect: frame, styleMask: [.titled, .closable],
+                               backing: .buffered, defer: false)
+        // Swift owns the window; AppKit's extra release on close would over-release it.
+        chooser.isReleasedWhenClosed = false
+        chooser.title = "Projector"
+        if let screen = NSScreen.main {
+            let visible = screen.visibleFrame
+            chooser.setFrameOrigin(NSPoint(x: visible.maxX - frame.width - 16,
+                                           y: visible.maxY - frame.height - 8))
+        } else {
+            chooser.center()
+        }
+        chooser.delegate = self
+
+        let power = NSButton(title: "Power On", target: self, action: #selector(powerOn(_:)))
+        power.frame = NSRect(x: 20, y: 164, width: 250, height: 32)
+        power.bezelStyle = .rounded
+        let focus = NSButton(title: "Open Focus", target: self, action: #selector(chooseFocus))
+        focus.frame = NSRect(x: 20, y: 124, width: 250, height: 32)
+        focus.bezelStyle = .rounded
+        let mac = NSButton(title: "Switch to Mac", target: self, action: #selector(chooseMac))
+        mac.frame = NSRect(x: 20, y: 84, width: 250, height: 32)
+        mac.bezelStyle = .rounded
+        let status = NSTextField(labelWithString: "")
+        status.frame = NSRect(x: 20, y: 54, width: 250, height: 18)
+        status.alignment = .center
+        status.textColor = .secondaryLabelColor
+        powerStatusLabel = status
+        let quitButton = NSButton(title: "Quit Nebula Focus", target: self, action: #selector(quit))
+        quitButton.frame = NSRect(x: 20, y: 18, width: 250, height: 22)
+        quitButton.isBordered = false
+        quitButton.font = .systemFont(ofSize: 11)
+        quitButton.contentTintColor = .secondaryLabelColor
+        chooser.contentView?.addSubview(power)
+        chooser.contentView?.addSubview(focus)
+        chooser.contentView?.addSubview(mac)
+        chooser.contentView?.addSubview(status)
+        chooser.contentView?.addSubview(quitButton)
+        actionsWindow = chooser
+        NSApp.activate(ignoringOtherApps: true)
+        chooser.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func powerOn(_ button: NSButton) {
+        button.isEnabled = false
+        powerStatusLabel?.stringValue = "Sending wake command…"
+        keyQueue.async {
+            let failure: String?
+            do {
+                let adb = try Adb()
+                try adb.key("KEYCODE_WAKEUP")
+                failure = nil
+            } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let chooser = button.window, chooser === self.actionsWindow else { return }
+                button.isEnabled = true
+                if let failure {
+                    self.powerStatusLabel?.stringValue = ""
+                    self.showActionError("Could not power on projector", message: failure)
+                } else {
+                    self.powerStatusLabel?.stringValue = "Wake command sent."
+                }
+            }
+        }
+    }
+
+    @objc private func chooseFocus() {
+        actionsWindow?.close()
+        openFocus()
+    }
+
+    @objc private func chooseMac() {
+        actionsWindow?.close()
+        switchToMac()
     }
 
     @objc private func openFocus() {
@@ -288,7 +370,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                     return true
                 }
                 guard stillOpen else { return }
-                try adb.checkDevice()
                 try adb.openManualFocus()
                 DispatchQueue.main.async {
                     guard currentSession == self.session, self.window != nil else { return }
@@ -311,19 +392,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         keyQueue.async { [weak self] in
             do {
                 let adb = try Adb()
-                try adb.checkDevice()
                 try adb.switchToMacInput()
             } catch {
                 DispatchQueue.main.async {
-                    self?.showInputError(error.localizedDescription)
+                    self?.showActionError("Could not switch to Mac input", message: error.localizedDescription)
                 }
             }
         }
     }
 
-    private func showInputError(_ message: String) {
+    private func showActionError(_ title: String, message: String) {
         let alert = NSAlert()
-        alert.messageText = "Could not switch to Mac input"
+        alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
         NSApp.activate(ignoringOtherApps: true)
@@ -335,6 +415,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let window = FocusWindow(contentRect: frame,
                                  styleMask: [.titled, .closable],
                                  backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.title = "Nebula Focus"
         window.center()
         window.delegate = self
@@ -422,6 +503,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let closingWindow = notification.object as? NSWindow else { return }
+        if closingWindow === actionsWindow {
+            actionsWindow = nil
+            powerStatusLabel = nil
+            return
+        }
+        guard closingWindow === window else { return }
         if let adb {
             keyQueue.async {
                 do {
@@ -443,7 +531,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 }
 
-let application = NSApplication.shared
-private let delegate = AppDelegate()
-application.delegate = delegate
-application.run()
+@main
+private struct NebulaFocusApplication {
+    static func main() {
+        let application = NSApplication.shared
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        // NSApplication keeps only a weak delegate reference.
+        withExtendedLifetime(delegate) {
+            application.run()
+        }
+    }
+}

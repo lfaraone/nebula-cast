@@ -2,16 +2,23 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+derived="$root/build/DerivedData"
 app="$root/build/Nebula Focus.app"
-mkdir -p "$app/Contents/MacOS"
-mkdir -p "$app/Contents/Resources"
-mkdir -p "$root/build/module-cache"
-cp "$root/macos/Info.plist" "$app/Contents/Info.plist"
-cp "$root/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
-CLANG_MODULE_CACHE_PATH="$root/build/module-cache" \
-SWIFT_MODULE_CACHE_PATH="$root/build/module-cache" \
-xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
-    -O -framework AppKit -framework Carbon \
-    "$root/macos/NebulaFocus.swift" -o "$app/Contents/MacOS/NebulaFocus"
+product="$derived/Build/Products/Release/Nebula Focus.app"
+extension="$app/Contents/PlugIns/NebulaControls.appex"
+
+mkdir -p "$root/build"
+rm -rf "$derived"
+xcodebuild -project "$root/NebulaFocus.xcodeproj" -scheme NebulaFocus \
+    -configuration Release -derivedDataPath "$derived" \
+    CODE_SIGNING_ALLOWED=NO build > "$root/build/xcodebuild.log" 2>&1 || {
+        tail -80 "$root/build/xcodebuild.log" >&2
+        exit 1
+    }
+
+rm -rf "$app"
+ditto "$product" "$app"
+codesign --force --sign - --entitlements "$root/macos/Controls.entitlements" "$extension"
 codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
 printf 'Built %s\n' "$app"

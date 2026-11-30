@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+built="$root/build/Nebula Focus.app"
+installed="${NEBULA_INSTALLED_APP:-$HOME/Applications/Nebula Focus.app}"
+extension="$built/Contents/PlugIns/NebulaControls.appex"
+plist=/usr/libexec/PlistBuddy
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+
+"$root/build-macos-app"
+codesign --verify --deep --strict "$built"
+test -x "$built/Contents/MacOS/NebulaFocus"
+test -x "$extension/Contents/MacOS/NebulaControls"
+test -s "$built/Contents/Resources/Metadata.appintents/extract.actionsdata"
+test -s "$extension/Contents/Resources/Metadata.appintents/extract.actionsdata"
+test "$("$plist" -c 'Print :CFBundleIdentifier' "$built/Contents/Info.plist")" = com.local.nebulafocus
+test "$("$plist" -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$built/Contents/Info.plist")" = nebula-focus
+test "$("$plist" -c 'Print :CFBundleIdentifier' "$extension/Contents/Info.plist")" = com.local.nebulafocus.controls
+test "$("$plist" -c 'Print :NSExtension:NSExtensionPointIdentifier' "$extension/Contents/Info.plist")" = com.apple.widgetkit-extension
+
+temporary=$(mktemp -d)
+trap 'rm -rf "$temporary"' EXIT HUP INT TERM
+mkdir -p "$temporary/module-cache"
+CLANG_MODULE_CACHE_PATH="$temporary/module-cache" \
+SWIFT_MODULE_CACHE_PATH="$temporary/module-cache" \
+xcrun swiftc -swift-version 5 -parse-as-library \
+    "$root/macos/ShowActionsIntent.swift" "$root/tests/IntentSmoke.swift" \
+    -o "$temporary/intent-smoke"
+"$temporary/intent-smoke"
+printf 'Built control bundle and App Intents metadata are valid\n'
+
+if [ ! -d "$installed" ]; then
+    printf 'Installed app missing: %s\n' "$installed" >&2
+    printf 'Run ./install-macos-app, then rerun this check.\n' >&2
+    exit 1
+fi
+codesign --verify --deep --strict "$installed"
+installed_extension="$installed/Contents/PlugIns/NebulaControls.appex"
+installed_version=$("$plist" -c 'Print :CFBundleVersion' "$installed/Contents/Info.plist")
+built_version=$("$plist" -c 'Print :CFBundleVersion' "$built/Contents/Info.plist")
+test "$installed_version" = "$built_version" || fail 'Installed app version differs; run ./install-macos-app.'
+registration=$(pluginkit -m -A -D -v -i com.local.nebulafocus.controls)
+printf '%s\n' "$registration" | grep -F -q -- "$installed_extension" || fail 'Installed control extension is not registered.'
+printf '%s\n' "$registration" | grep -q '^ (1 plug-in)$' || fail 'More than one control extension is registered.'
+printf 'Installed control extension is registered exactly once\n'

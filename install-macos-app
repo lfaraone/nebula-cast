@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+built="$root/build/Nebula Focus.app"
+installed="${NEBULA_INSTALLED_APP:-$HOME/Applications/Nebula Focus.app}"
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+if [ ! -d "$built" ]; then
+    printf 'Build the app first with ./build-macos-app\n' >&2
+    exit 1
+fi
+
+mkdir -p "$(dirname -- "$installed")"
+# Replace the bundle instead of merging into an old copy. A merged bundle can
+# keep stale signed files and fail code signature verification.
+pkill -x NebulaFocus >/dev/null 2>&1 || true
+# Launch Services can use the display name for GUI-launched processes.
+pkill -x 'Nebula Focus' >/dev/null 2>&1 || true
+pluginkit -r "$built/Contents/PlugIns/NebulaControls.appex" >/dev/null 2>&1 || true
+"$lsregister" -u "$built" >/dev/null 2>&1 || true
+if [ -d "$installed" ]; then
+    pluginkit -r "$installed/Contents/PlugIns/NebulaControls.appex" >/dev/null 2>&1 || true
+    "$lsregister" -u "$installed" >/dev/null 2>&1 || true
+    rm -rf "$installed"
+fi
+ditto "$built" "$installed"
+codesign --verify --deep --strict "$installed"
+"$lsregister" -f "$installed"
+pluginkit -a "$installed/Contents/PlugIns/NebulaControls.appex"
+open "$installed"
+printf 'Installed %s\n' "$installed"

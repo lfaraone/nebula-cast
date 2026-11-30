@@ -30,8 +30,26 @@ class FocusError(Exception):
 class Adb:
     def __init__(self, executable: str, serial: str | None):
         self.prefix = [executable]
+        serial = serial or os.environ.get("ANDROID_SERIAL")
         if serial:
             self.prefix += ["-s", serial]
+            state = self.run("get-state").strip()
+            if state != "device":
+                raise FocusError(f"ADB device {serial} is {state or 'unavailable'}")
+        else:
+            devices = [
+                fields[0]
+                for line in self.run("devices").splitlines()
+                if (fields := line.split())[1:2] == ["device"]
+            ]
+            if not devices:
+                raise FocusError("No connected, authorised ADB device found")
+            if len(devices) > 1:
+                raise FocusError(
+                    f"Multiple authorised ADB devices found: {', '.join(devices)}. "
+                    "Choose the projector with --serial."
+                )
+            self.prefix += ["-s", devices[0]]
 
     def run(self, *args: str, timeout: float = 15) -> str:
         command = [*self.prefix, *args]
@@ -50,20 +68,6 @@ class Adb:
 
     def key(self, name: str) -> None:
         self.run("shell", "input", "keyevent", name)
-
-
-def check_device(adb: Adb, serial: str | None) -> None:
-    if serial:
-        state = adb.run("get-state").strip()
-        if state != "device":
-            raise FocusError(f"ADB device {serial} is {state or 'unavailable'}")
-        return
-    lines = adb.run("devices").splitlines()[1:]
-    devices = [line.split()[0] for line in lines if line.split()[1:] == ["device"]]
-    if not devices:
-        raise FocusError("No connected, authorized ADB device found")
-    if len(devices) > 1:
-        raise FocusError("Multiple ADB devices found; choose the projector with --serial")
 
 
 def dump_ui(adb: Adb) -> ET.Element:
@@ -171,15 +175,19 @@ def interactive_focus(adb: Adb) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Adjust Nebula Cosmos 4K SE manual focus over ADB")
+    parser = argparse.ArgumentParser(description="Adjust focus or wake a Nebula Cosmos 4K SE over ADB")
     parser.add_argument("--serial", help="ADB serial when more than one device is connected")
     parser.add_argument("--adb", default="adb", help="ADB executable (default: adb)")
+    parser.add_argument("--power-on", action="store_true", help="Wake the projector from standby and exit")
     args = parser.parse_args()
     try:
-        if not sys.stdin.isatty():
+        if not args.power_on and not sys.stdin.isatty():
             raise FocusError("Interactive focus needs a terminal for left/right arrow keys")
         adb = Adb(args.adb, args.serial)
-        check_device(adb, args.serial)
+        if args.power_on:
+            adb.key("KEYCODE_WAKEUP")
+            print("Wake command sent.")
+            return 0
         open_manual_focus(adb)
         try:
             interactive_focus(adb)
